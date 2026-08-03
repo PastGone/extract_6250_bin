@@ -1,1 +1,3 @@
 extract_result/binwalk/*
+extract_result/unblob/*
+unblob.log
