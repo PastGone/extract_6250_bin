@@ -102,15 +102,8 @@ mkdir -p "$RESULT_BASE"
 log "==================== 编译 Go 工具 ===================="
 mkdir -p "$BIN_DIR"
 
-TOOLS=(
-    "firmware_split"
-    "gfh_sub_partition"
-    "alice_decompress"
-    "fat12_extract"
-    "rom_resource_extract"
-)
-
-for tool in "${TOOLS[@]}"; do
+# 单文件工具: firmware_split, gfh_sub_partition, fat12_extract, rom_resource_extract
+for tool in firmware_split gfh_sub_partition fat12_extract rom_resource_extract; do
     log "编译 $tool..."
     if (cd "$GO_SRC_DIR/$tool" && go build -o "$BIN_DIR/$tool" main.go) 2>&1; then
         log "  ✓ $tool"
@@ -119,6 +112,15 @@ for tool in "${TOOLS[@]}"; do
         exit 1
     fi
 done
+
+# 多文件工具: alice (共享入口, 4 文件)
+log "编译 alice..."
+if (cd "$GO_SRC_DIR/alice" && go build -o "$BIN_DIR/alice" .) 2>&1; then
+    log "  ✓ alice"
+else
+    log_err "  ✗ alice 编译失败"
+    exit 1
+fi
 echo ""
 
 # ============================================================
@@ -150,7 +152,7 @@ run_step "gfh_sub_partition" "$GFH_DIR" \
 echo ""
 
 # ============================================================
-# 步骤 3: alice_decompress - ALICE 解压
+# 步骤 3: alice - ALICE 解压 (合并工具, 默认解压模式)
 # ============================================================
 log "==================== [3/5] ALICE 解压 ===================="
 ALICE_DIR="$RESULT_BASE/alice_decompress"
@@ -158,8 +160,8 @@ ALICE_DIR="$RESULT_BASE/alice_decompress"
 if [[ -f "$EXTRA_SECTION_BIN" ]]; then
     mkdir -p "$ALICE_DIR"
     ALICE_OUTPUT="$ALICE_DIR/extra_section.decompressed"
-    run_step "alice_decompress" "$ALICE_DIR" \
-        "$BIN_DIR/alice_decompress" \
+    run_step "alice" "$ALICE_DIR" \
+        "$BIN_DIR/alice" \
             --auto \
             -o "$ALICE_OUTPUT" \
             "$EXTRA_SECTION_BIN"

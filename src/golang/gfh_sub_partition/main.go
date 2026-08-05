@@ -77,17 +77,33 @@ type extractResult struct {
 }
 
 // parseGFHChain 解析 GFH 头部链
+// GFH 头链总长度由第一个 FILE_INFO 头中 [0x28] 字段决定
+// (该字段指向数据区起始偏移，即 GFH 头链的结束位置)
 func parseGFHChain(data []byte, startOffset int) []gfhHeader {
 	var chain []gfhHeader
+
+	// 读取 GFH 头链实际结束位置: FILE_INFO[0x28] = 数据区相对 GFH 起始的偏移
+	dataLen := len(data)
+	if startOffset+0x2C > dataLen {
+		return chain
+	}
+	gfhDataOffset := binary.LittleEndian.Uint32(data[startOffset+0x28:])
+	chainEnd := startOffset + int(gfhDataOffset)
+	if chainEnd > dataLen {
+		chainEnd = dataLen
+	}
+
 	pos := startOffset
 
-	for pos < len(data)-4 {
+	for pos < chainEnd-4 {
 		magic := string(data[pos : pos+4])
 
 		// 检查是否为 GFH 魔术字
 		if magic[:3] != "MMM" {
 			break
 		}
+
+		remaining := chainEnd - pos // 该头在头链内最多可用的字节数
 
 		gfhType, ok := gfhMagics[magic]
 		if !ok {
@@ -101,55 +117,94 @@ func parseGFHChain(data []byte, startOffset int) []gfhHeader {
 		}
 
 		switch magic {
-		case "\x4D\x4D\x4D\x01": // FILE_INFO - 56 字节标准头
-			if pos+56 > len(data) {
-				return chain
+		case "\x4D\x4D\x4D\x01": // FILE_INFO
+			// [+4] 作为 uint16 表示到下一个 GFH 头的距离
+			// 标准 FILE_INFO = 0x38 = 56 字节
+			// 非标准 FILE_INFO (如固件名扩展头) 可能为其他值
+			declared := 56
+			if pos+6 <= dataLen {
+				ds := int(binary.LittleEndian.Uint16(data[pos+4:]))
+				if ds >= 8 && ds <= remaining {
+					declared = ds
+				}
 			}
-			entry.Size = 56
-			entry.PartSize = binary.LittleEndian.Uint32(data[pos+0x20:])
-			// 读取标识符 (offset 8-20)
-			idBytes := data[pos+8 : pos+20]
-			entry.Identifier = strings.TrimRight(string(idBytes), "\x00")
-			entry.Field24 = binary.LittleEndian.Uint32(data[pos+0x18:])
-			entry.Field28 = binary.LittleEndian.Uint32(data[pos+0x1C:])
+			readSize := declared
+			if readSize > remaining {
+				readSize = remaining
+			}
+			entry.Size = readSize
+			// part_size 位于偏移 0x20，仅在 readSize 足够大时读取
+			if readSize > 0x20 && pos+0x24 <= dataLen {
+				entry.PartSize = binary.LittleEndian.Uint32(data[pos+0x20:])
+			}
+			if readSize > 0x1C && pos+0x20 <= dataLen {
+				entry.Field24 = binary.LittleEndian.Uint32(data[pos+0x18:])
+				entry.Field28 = binary.LittleEndian.Uint32(data[pos+0x1C:])
+			}
+			// 标识符位于偏移 8~19，仅在 readSize >= 20 时读取
+			if readSize >= 20 && pos+20 <= dataLen {
+				idBytes := data[pos+8 : pos+20]
+				entry.Identifier = strings.TrimRight(string(idBytes), "\x00")
+			}
 			chain = append(chain, entry)
-			pos += 56
+			pos += readSize
 
 		case "\x4D\x4D\x4D\x03": // GFH_EXT
-			if pos+8 > len(data) {
-				return chain
+			// [+4] uint16 = 到下一个头的距离
+			if pos+12 <= dataLen {
+				entry.Field8 = binary.LittleEndian.Uint32(data[pos+8:])
+				entry.Field12 = binary.LittleEndian.Uint32(data[pos+12:])
 			}
-			size := binary.LittleEndian.Uint32(data[pos+4:])
-			entry.Size = int(size)
-			entry.Field8 = binary.LittleEndian.Uint32(data[pos+8:])
-			entry.Field12 = binary.LittleEndian.Uint32(data[pos+12:])
+			if pos+6 <= dataLen {
+				declared := int(binary.LittleEndian.Uint16(data[pos+4:]))
+				if declared >= 8 && declared <= remaining {
+					entry.Size = declared
+				} else {
+					entry.Size = remaining
+				}
+			} else {
+				entry.Size = remaining
+			}
 			chain = append(chain, entry)
-			pos += int(size)
+			pos += entry.Size
 
 		case "\x4D\x4D\x4D\x05": // EMI_INFO
-			if pos+8 > len(data) {
-				return chain
+			// [+4] uint16 = 到下一个头的距离
+			if pos+12 <= dataLen {
+				entry.ExtMarker = fmt.Sprintf("%x", data[pos+8:pos+12])
 			}
-			size := binary.LittleEndian.Uint32(data[pos+4:])
-			entry.Size = int(size)
-			entry.ExtMarker = fmt.Sprintf("%x", data[pos+8:pos+12])
+			if pos+6 <= dataLen {
+				declared := int(binary.LittleEndian.Uint16(data[pos+4:]))
+				if declared >= 8 && declared <= remaining {
+					entry.Size = declared
+				} else {
+					entry.Size = remaining
+				}
+			} else {
+				entry.Size = remaining
+			}
 			chain = append(chain, entry)
-			pos += int(size)
+			pos += entry.Size
 
 		case "\x4D\x4D\x4D\x02": // GFH_INFO
-			if pos+8 > len(data) {
-				return chain
+			// [+4] uint16 = 到下一个头的距离
+			if pos+6 <= dataLen {
+				declared := int(binary.LittleEndian.Uint16(data[pos+4:]))
+				if declared >= 8 && declared <= remaining {
+					entry.Size = declared
+				} else {
+					entry.Size = remaining
+				}
+			} else {
+				entry.Size = remaining
 			}
-			size := binary.LittleEndian.Uint32(data[pos+4:])
-			entry.Size = int(size)
 			chain = append(chain, entry)
-			pos += int(size)
+			pos += entry.Size
 
 		default:
-			entry.Size = 56
+			entry.Size = remaining
 			chain = append(chain, entry)
-			pos += 56
-			break
+			pos += remaining
 		}
 	}
 

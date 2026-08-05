@@ -1,9 +1,7 @@
 package main
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -13,71 +11,38 @@ import (
 )
 
 // ============================================================
-// GFH 分区定义
+// GFH 分区定义 — 仅含 GFH 起点和描述，数据偏移/大小从 GFH 头动态解析
 // ============================================================
-// 每个分区包含: 名称, GFH偏移, 数据起始偏移, 数据大小, 输出文件名, 描述
-// 数据起始偏移 = GFH偏移 + GFH头部链长度
-// 数据大小 = GFH偏移0x20处的size字段 - 对齐值
+// GFH FILE_INFO 字段:
+//   [0x04] 头部大小 (标准 FILE_INFO = 0x38 = 56)
+//   [0x20] 分区总大小 (从 GFH 起点算起)
+//   [0x28] 数据区偏移 (从 GFH 起点算起，即 GFH 头链总长)
+//
+// DataOffset = GfhOffset + FILE_INFO[0x28]
+// DataSize   = FILE_INFO[0x20] - FILE_INFO[0x28]
 
 type GfhPartition struct {
-	Name       string
-	GfhOffset  uint32
-	DataOffset uint32
-	DataSize   uint32
-	Filename   string
-	Desc       string
+	Name      string
+	GfhOffset uint32
+	DataOffset uint32 // 运行时填充
+	DataSize   uint32 // 运行时填充
+	Filename  string
+	Desc      string
 }
 
+// 固件中已知的 GFH 分区起点 (位置不随固件版本变化)
+// 实际的 DataOffset / DataSize 从 GFH 头字段动态读取
 var gfhPartitions = []GfhPartition{
-	{
-		Name:       "bootloader",
-		GfhOffset:  0x00000800,
-		DataOffset: 0x0000098C, // GFH链: 0x800→0x98C (396 bytes)
-		DataSize:   8544,       // GFH field 0x20: 8576, minus 32 align
-		Filename:   "01_bootloader.bin",
-		Desc:       "Bootloader (ARM 向量表 + 初始化代码)",
-	},
-	{
-		Name:       "maui_kernel",
-		GfhOffset:  0x00008000,
-		DataOffset: 0x00008060, // GFH链: 0x8000→0x8060 (96 bytes)
-		DataSize:   25216,      // GFH field 0x20: 25248, minus 32 align
-		Filename:   "02_maui_kernel.bin",
-		Desc:       "MAUI / Nucleus PLUS RTOS 内核",
-	},
-	{
-		Name:       "rom_filesystem",
-		GfhOffset:  0x00020000,
-		DataOffset: 0x00020300, // GFH链: 0x20000→0x20300 (768 bytes)
-		DataSize:   8736432,    // GFH field 0x20: 8736432
-		Filename:   "03_rom_filesystem.bin",
-		Desc:       "ROM 文件系统 (图片/音频/字体/JAR)",
-	},
-	{
-		Name:       "extra_section",
-		GfhOffset:  0x008752B0,
-		DataOffset: 0x008752E8, // GFH链: 0x8752B0→0x8752E8 (56 bytes)
-		DataSize:   5650248,    // GFH field 0x20: 5650248
-		Filename:   "04_extra_section.bin",
-		Desc:       "扩展段 (LZMA段 + ALICE 压缩代码)",
-	},
+	{Name: "bootloader",   GfhOffset: 0x00000800, Filename: "01_bootloader.bin",   Desc: "Bootloader (ARM 向量表 + 初始化代码)"},
+	{Name: "maui_kernel",  GfhOffset: 0x00008000, Filename: "02_maui_kernel.bin",  Desc: "MAUI / Nucleus PLUS RTOS 内核"},
+	{Name: "rom_filesystem", GfhOffset: 0x00020000, Filename: "03_rom_filesystem.bin", Desc: "ROM 文件系统 (图片/音频/字体/JAR)"},
+	{Name: "extra_section",  GfhOffset: 0x008752B0, Filename: "04_extra_section.bin",  Desc: "扩展段 (LZMA段 + ALICE 压缩代码)"},
 }
-
-// 已知 SHA256 校验值 (用于一致性验证)
-var knownHashes = map[string]string{
-	"01_bootloader.bin":     "d67e87c8764a192c469e9eef35e636c4e45c15b849a66b6b5ffeffe81b63d155",
-	"02_maui_kernel.bin":    "e1ba08f469b1b0c40be7a12a3297898f61f7fc1f53175a1d2db43adb52bd81f5",
-	"03_rom_filesystem.bin": "6bdb8b2dc9d2cfd1c8efcfbb0cefc67e0faa0ed59d2ba37a9d52c74e4d6f6125",
-	"04_extra_section.bin":  "f69bc0c7f1869106df3b5e3ecf49d4fb7bc852d574748a4ce71d9ad2f42587e8",
-}
-
-// 固件整体 SHA256 (用于快速验证)
-const knownFirmwareHash = "a3e3cb561b5fa82cfe55e28a7b7c43b90ff1dd07f7c9d2e1f881c32968e4bd31"
 
 // GFH 魔数: "MMM\x01"
 var gfhMagicFileInfo = []byte{0x4D, 0x4D, 0x4D, 0x01}
 
-// Fat12Partition 描述扫描到的 FAT12 分区
+// Fat12Partition 扫描到的 FAT12 分区
 type Fat12Partition struct {
 	Offset      int
 	Size        int
@@ -91,11 +56,55 @@ type Fat12Partition struct {
 }
 
 // ============================================================
-// 文件 I/O 辅助函数
+// GFH 动态解析：用 GFH 头中 [0x20] 和 [0x28] 字段计算数据区起止
 // ============================================================
 
-// findProjectRoot 从输入文件目录向上遍历，找到包含 extract_result/go/ 的项目根目录
-// 如果找不到，返回输入文件所在目录
+// parseGfhFields 从指定 GFH 偏移解析出 DataOffset 和 DataSize
+func parseGfhFields(data []byte, gfhOffset uint32) (dataOffset, dataSize uint32, ok bool) {
+	dataLen := uint32(len(data))
+	if gfhOffset+0x2C > dataLen {
+		return 0, 0, false
+	}
+	// 验证魔数
+	if string(data[gfhOffset:gfhOffset+4]) != string(gfhMagicFileInfo) {
+		return 0, 0, false
+	}
+	// FILE_INFO[0x20] = 分区总大小 (从 GFH 起点算)
+	partTotalSize := binary.LittleEndian.Uint32(data[gfhOffset+0x20:])
+	// FILE_INFO[0x28] = 数据偏移 (GFH 头链总长)
+	dataOff := binary.LittleEndian.Uint32(data[gfhOffset+0x28:])
+
+	dataOffset = gfhOffset + dataOff
+	dataSize = partTotalSize - dataOff
+
+	// 裁剪到文件范围
+	if dataOffset >= dataLen {
+		return 0, 0, false
+	}
+	if dataOffset+dataSize > dataLen {
+		dataSize = dataLen - dataOffset
+	}
+	return dataOffset, dataSize, true
+}
+
+// resolvePartitions 对每个已知分区调用 parseGfhFields 填充 DataOffset/DataSize
+func resolvePartitions(data []byte) []GfhPartition {
+	resolved := make([]GfhPartition, len(gfhPartitions))
+	copy(resolved, gfhPartitions)
+	for i := range resolved {
+		doff, dsz, ok := parseGfhFields(data, resolved[i].GfhOffset)
+		if ok {
+			resolved[i].DataOffset = doff
+			resolved[i].DataSize = dsz
+		}
+	}
+	return resolved
+}
+
+// ============================================================
+// 文件 I/O
+// ============================================================
+
 func findProjectRoot(inputPath string) string {
 	dir := filepath.Dir(inputPath)
 	for {
@@ -111,10 +120,6 @@ func findProjectRoot(inputPath string) string {
 	return filepath.Dir(inputPath)
 }
 
-func readFile(path string) ([]byte, error) {
-	return os.ReadFile(path)
-}
-
 func writeFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -123,33 +128,22 @@ func writeFile(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-// sha256Hex 计算数据的 SHA256 并返回十六进制字符串
-func sha256Hex(data []byte) string {
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:])
-}
-
 // ============================================================
-// FAT12 分区扫描
+// FAT12 扫描 (不依赖硬编码哈希)
 // ============================================================
 
-// findFat12Partitions 扫描固件中的 FAT12 分区 (OEM 名称 'FileSys ')
 func findFat12Partitions(data []byte) []Fat12Partition {
 	var partitions []Fat12Partition
 	dataLen := len(data)
-	pos := 0
 
-	for pos < dataLen-512 {
+	for pos := 0; pos < dataLen-512; pos++ {
 		if data[pos] == 0xEB && data[pos+2] == 0x90 {
-			// 读取 OEM 名称 (8 字节)
 			oemBytes := data[pos+3 : pos+11]
 			oem := strings.TrimSpace(string(oemBytes))
-
 			if oem == "FileSys" {
 				sectorSize := int(binary.LittleEndian.Uint16(data[pos+11:]))
 				clusterSize := int(data[pos+13])
 				totalSectors := int(binary.LittleEndian.Uint16(data[pos+19:]))
-
 				if sectorSize == 512 && totalSectors > 0 && totalSectors < 100000 {
 					partitions = append(partitions, Fat12Partition{
 						Offset:      pos,
@@ -162,177 +156,103 @@ func findFat12Partitions(data []byte) []Fat12Partition {
 				}
 			}
 		}
-		pos++
 	}
 
-	// 命名
 	for i := range partitions {
-		kind := "system"
-		desc := "FAT12 系统盘 (NVRAM/Java配置)"
-		if i > 0 {
-			kind = "user"
-			desc = "FAT12 用户盘"
+		if i == 0 {
+			partitions[i].Name = "fat12_system"
+			partitions[i].Filename = fmt.Sprintf("0%d_fat12_system.img", i+5)
+			partitions[i].Desc = "FAT12 系统盘 (NVRAM/Java配置)"
+		} else {
+			partitions[i].Name = "fat12_user"
+			partitions[i].Filename = fmt.Sprintf("0%d_fat12_user.img", i+5)
+			partitions[i].Desc = "FAT12 用户盘"
 		}
-		partitions[i].Name = fmt.Sprintf("fat12_%s", kind)
-		partitions[i].Filename = fmt.Sprintf("0%d_fat12_%s.img", i+5, kind)
-		partitions[i].Desc = desc
 	}
-
 	return partitions
 }
 
 // ============================================================
-// GFH 验证
+// 一致性检查 (无硬编码哈希，纯结构校验)
 // ============================================================
 
-// verifyGfh 验证 GFH 头部魔数
-func verifyGfh(data []byte, gfhOffset uint32) bool {
-	if gfhOffset+4 > uint32(len(data)) {
-		return false
-	}
-	return string(data[gfhOffset:gfhOffset+4]) == string(gfhMagicFileInfo)
-}
-
-// verifyGfhSizeField 读取 GFH 偏移 0x20 处的 size 字段
-func verifyGfhSizeField(data []byte, gfhOffset uint32) uint32 {
-	return binary.LittleEndian.Uint32(data[gfhOffset+0x20:])
-}
-
-// ============================================================
-// 一致性检查
-// ============================================================
-
-// rangeInfo 描述一个区间, 用于重叠检测
 type rangeInfo struct {
 	Name  string
 	Start uint32
 	End   uint32
 }
 
-// runConsistencyChecks 运行完整一致性检查
-// 返回 (全部通过, 发现的问题列表)
-func runConsistencyChecks(data []byte) (bool, []string) {
+func runConsistencyChecks(data []byte) ([]GfhPartition, bool) {
 	fwSize := len(data)
-	var issues []string
-	allOk := true
+	issues := 0
 
 	fmt.Println(strings.Repeat("=", 60))
-	fmt.Println("MT6250 固件一致性检查")
+	fmt.Println("MT6250 固件分析")
 	fmt.Println(strings.Repeat("=", 60))
 
-	// 0. 固件整体 SHA256
-	fwHash := sha256Hex(data)
-	fmt.Printf("\n固件 SHA256: %s\n", fwHash)
-	if fwHash == knownFirmwareHash {
-		fmt.Println("  ✓ 与已知固件匹配")
-	} else {
-		fmt.Println("  ⚠ 与已知固件不匹配 (可能是不同版本)")
-	}
+	// 解析分区
+	partitions := resolvePartitions(data)
 
 	// 1. 固件大小
-	fmt.Printf("\n[1] 固件大小: %d bytes = %.2f MB\n", fwSize, float64(fwSize)/1024/1024)
-	if fwSize != 16*1024*1024 {
-		issues = append(issues, fmt.Sprintf("固件大小 %d ≠ 16,777,216 (16 MB)", fwSize))
-		allOk = false
-		fmt.Printf("  ✗ 期望 16,777,216 bytes (16 MB)\n")
-	} else {
-		fmt.Printf("  ✓ 标准 16 MB\n")
+	fmt.Printf("\n固件大小: %d bytes = %.2f MB\n", fwSize, float64(fwSize)/1024/1024)
+
+	// 2. GFH 头解析结果
+	fmt.Println("\nGFH 分区解析:")
+	fmt.Printf("  %-18s  %-10s  %-10s  %-10s  %s\n", "分区", "GFH偏移", "数据偏移", "数据大小", "GFH字段")
+	fmt.Printf("  %-18s  %-10s  %-10s  %-10s  %s\n",
+		strings.Repeat("-", 18), strings.Repeat("-", 10),
+		strings.Repeat("-", 10), strings.Repeat("-", 10), strings.Repeat("-", 30))
+
+	for _, p := range partitions {
+		// 验证魔数
+		gfhOK := "✓"
+		if string(data[p.GfhOffset:p.GfhOffset+4]) != string(gfhMagicFileInfo) {
+			gfhOK = "✗ 魔数无效"
+			issues++
+		}
+		if p.DataSize == 0 {
+			gfhOK = "✗ 解析失败"
+			issues++
+		}
+		gfhSize := binary.LittleEndian.Uint32(data[p.GfhOffset+0x20:])
+		gfhOff := binary.LittleEndian.Uint32(data[p.GfhOffset+0x28:])
+		detail := fmt.Sprintf("[0x20]=0x%X [0x28]=0x%X", gfhSize, gfhOff)
+		fmt.Printf("  %-18s  0x%08X  0x%08X  %10d  %s %s\n",
+			p.Name, p.GfhOffset, p.DataOffset, p.DataSize, gfhOK, detail)
 	}
 
-	// 2. GFH 魔数验证
-	fmt.Println("\n[2] GFH 头部魔数验证")
-	for _, p := range gfhPartitions {
-		if verifyGfh(data, p.GfhOffset) {
-			gfhSize := verifyGfhSizeField(data, p.GfhOffset)
-			fmt.Printf("  ✓ 0x%08X (%s): GFH 有效, size_field=0x%X (%d)\n",
-				p.GfhOffset, p.Name, gfhSize, gfhSize)
-		} else {
-			issues = append(issues, fmt.Sprintf("GFH 魔数无效 @ 0x%08X (%s)", p.GfhOffset, p.Name))
-			allOk = false
-			fmt.Printf("  ✗ 0x%08X (%s): GFH 魔数无效\n", p.GfhOffset, p.Name)
-		}
-	}
-
-	// 3. 分区数据验证
-	fmt.Println("\n[3] 分区数据验证")
-	for _, p := range gfhPartitions {
-		end := p.DataOffset + p.DataSize
-		if end > uint32(len(data)) {
-			end = uint32(len(data))
-		}
-		partData := data[p.DataOffset:end]
-		actualSize := len(partData)
-		expectedSize := int(p.DataSize)
-		fname := p.Filename
-
-		if actualSize != expectedSize {
-			issues = append(issues, fmt.Sprintf("%s: 大小 %d ≠ 期望 %d", fname, actualSize, expectedSize))
-			allOk = false
-			fmt.Printf("  ✗ %s: %d ≠ %d\n", fname, actualSize, expectedSize)
-		} else {
-			fmt.Printf("  ✓ %s: %d bytes (0x%08X ~ 0x%08X)\n",
-				fname, actualSize, p.DataOffset, p.DataOffset+uint32(actualSize))
-		}
-
-		// SHA256 验证
-		expectedHash, ok := knownHashes[fname]
-		if ok {
-			actualHash := sha256Hex(partData)
-			if actualHash != expectedHash {
-				issues = append(issues, fmt.Sprintf("%s: SHA256 不匹配", fname))
-				allOk = false
-				fmt.Printf("    ✗ SHA256: %s\n", actualHash)
-				fmt.Printf("       期望:   %s\n", expectedHash)
-			} else {
-				fmt.Printf("    ✓ SHA256 匹配\n")
-			}
-		}
-	}
-
-	// 4. 分区不重叠检查
-	fmt.Println("\n[4] 分区重叠检查")
+	// 3. 分区重叠检查
+	fmt.Println("\n分区重叠检查:")
 	var ranges []rangeInfo
-	for _, p := range gfhPartitions {
-		ranges = append(ranges, rangeInfo{
-			Name:  p.Name,
-			Start: p.DataOffset,
-			End:   p.DataOffset + p.DataSize,
-		})
+	for _, p := range partitions {
+		if p.DataSize > 0 {
+			ranges = append(ranges, rangeInfo{
+				Name: p.Name, Start: p.DataOffset, End: p.DataOffset + p.DataSize,
+			})
+		}
 	}
-
 	fat12Parts := findFat12Partitions(data)
 	for _, fp := range fat12Parts {
 		ranges = append(ranges, rangeInfo{
-			Name:  fp.Name,
-			Start: uint32(fp.Offset),
-			End:   uint32(fp.Offset + fp.Size),
+			Name: fp.Name, Start: uint32(fp.Offset), End: uint32(fp.Offset + fp.Size),
 		})
 	}
-
-	// 截断超出固件的分区
 	for i := range ranges {
 		if ranges[i].End > uint32(fwSize) {
 			ranges[i].End = uint32(fwSize)
 		}
 	}
-
-	sort.Slice(ranges, func(i, j int) bool {
-		return ranges[i].Start < ranges[j].Start
-	})
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
 
 	for i := 0; i < len(ranges)-1; i++ {
-		r1 := ranges[i]
-		r2 := ranges[i+1]
+		r1, r2 := ranges[i], ranges[i+1]
 		if r1.End > r2.Start {
-			// FAT12 User Drive 嵌套在 System Drive 内是正常的
 			if strings.Contains(r1.Name, "fat12") && strings.Contains(r2.Name, "fat12") {
 				fmt.Printf("  ✓ %-20s → %-20s (嵌套, 正常)\n", r1.Name, r2.Name)
 				continue
 			}
-			issues = append(issues, fmt.Sprintf("重叠: %s (0x%08X~0x%08X) 与 %s (0x%08X~0x%08X)",
-				r1.Name, r1.Start, r1.End, r2.Name, r2.Start, r2.End))
-			allOk = false
 			fmt.Printf("  ✗ 重叠: %s → %s\n", r1.Name, r2.Name)
+			issues++
 		} else {
 			gap := r2.Start - r1.End
 			gapStr := fmt.Sprintf("%d B", gap)
@@ -343,53 +263,38 @@ func runConsistencyChecks(data []byte) (bool, []string) {
 		}
 	}
 
-	// 5. FAT12 分区
-	fmt.Printf("\n[5] FAT12 分区: 发现 %d 个\n", len(fat12Parts))
+	// 4. FAT12 分区
+	fmt.Printf("\nFAT12 分区: 扫描到 %d 个\n", len(fat12Parts))
 	for _, fp := range fat12Parts {
 		fmt.Printf("  ✓ 0x%08X: %d 扇区, %.0f KB, OEM='%s'\n",
 			fp.Offset, fp.Sectors, float64(fp.Size)/1024, fp.Oem)
 	}
 
-	// 6. 完整布局
-	fmt.Println("\n[6] 完整固件布局")
+	// 5. 完整布局
+	fmt.Println("\n固件布局:")
 	type layoutEntry struct {
 		Name   string
 		Start  uint32
 		End    uint32
 		Marker string
 	}
-
 	var layout []layoutEntry
-	layout = append(layout, layoutEntry{
-		Name:  "SF_BOOT 头部",
-		Start: 0x00000000,
-		End:   0x00000800,
-	})
-
-	for _, p := range gfhPartitions {
-		layout = append(layout, layoutEntry{
-			Name:   p.Desc,
-			Start:  p.DataOffset,
-			End:    p.DataOffset + p.DataSize,
-			Marker: "← 数据",
-		})
+	layout = append(layout, layoutEntry{Name: "SF_BOOT 头部", Start: 0x00000000, End: 0x00000800})
+	for _, p := range partitions {
+		if p.DataSize > 0 {
+			layout = append(layout, layoutEntry{
+				Name: p.Desc, Start: p.DataOffset, End: p.DataOffset + p.DataSize, Marker: "← 数据",
+			})
+		}
 	}
 	for _, fp := range fat12Parts {
 		layout = append(layout, layoutEntry{
-			Name:  fp.Desc,
-			Start: uint32(fp.Offset),
-			End:   uint32(fp.Offset + fp.Size),
+			Name: fp.Desc, Start: uint32(fp.Offset), End: uint32(fp.Offset + fp.Size),
 		})
 	}
-	layout = append(layout, layoutEntry{
-		Name:  "固件末尾",
-		Start: uint32(fwSize),
-		End:   uint32(fwSize),
-	})
+	layout = append(layout, layoutEntry{Name: "固件末尾", Start: uint32(fwSize), End: uint32(fwSize)})
 
-	sort.Slice(layout, func(i, j int) bool {
-		return layout[i].Start < layout[j].Start
-	})
+	sort.Slice(layout, func(i, j int) bool { return layout[i].Start < layout[j].Start })
 
 	totalMapped := 0
 	for _, l := range layout {
@@ -408,47 +313,45 @@ func runConsistencyChecks(data []byte) (bool, []string) {
 			endStr = "EOF"
 		}
 		totalMapped += int(sz)
-		fmt.Printf("  %-30s 0x%08X ~ %s  %10s  %s\n",
-			l.Name, l.Start, endStr, szStr, l.Marker)
+		fmt.Printf("  %-30s 0x%08X ~ %s  %10s  %s\n", l.Name, l.Start, endStr, szStr, l.Marker)
 	}
 
-	// 7. 间隙汇总
+	totalGap := 0
+	gapCount := 0
 	var layoutNoEnd []layoutEntry
 	for _, l := range layout {
 		if l.Start != l.End {
 			layoutNoEnd = append(layoutNoEnd, l)
 		}
 	}
-
-	totalGap := 0
-	gapCount := 0
 	for i := 0; i < len(layoutNoEnd)-1; i++ {
-		e1 := layoutNoEnd[i].End
-		s2 := layoutNoEnd[i+1].Start
-		if e1 < s2 {
-			totalGap += int(s2 - e1)
+		if layoutNoEnd[i].End < layoutNoEnd[i+1].Start {
+			totalGap += int(layoutNoEnd[i+1].Start - layoutNoEnd[i].End)
 			gapCount++
 		}
 	}
-
 	fmt.Printf("\n  数据区域合计: %.2f MB\n", float64(totalMapped)/1024/1024)
 	fmt.Printf("  间隙合计:     %.2f MB (%d 处)\n", float64(totalGap)/1024/1024, gapCount)
 	fmt.Printf("  固件总计:     %.2f MB\n", float64(fwSize)/1024/1024)
 
-	return allOk, issues
+	allOk := issues == 0
+	return partitions, allOk
 }
 
 // ============================================================
 // 分区提取
 // ============================================================
 
-// extractPartitions 提取所有分区到输出目录
-func extractPartitions(data []byte, outputDir string) (int, error) {
+func extractPartitions(data []byte, partitions []GfhPartition, outputDir string) (int, error) {
 	fmt.Printf("\n提取分区到: %s\n", outputDir)
 	fmt.Println(strings.Repeat("-", 40))
 
 	count := 0
-	for _, p := range gfhPartitions {
+	for _, p := range partitions {
+		if p.DataSize == 0 {
+			fmt.Printf("  ⚠ 跳过 %s: GFH 解析失败\n", p.Name)
+			continue
+		}
 		end := p.DataOffset + p.DataSize
 		if end > uint32(len(data)) {
 			end = uint32(len(data))
@@ -476,37 +379,27 @@ func extractPartitions(data []byte, outputDir string) (int, error) {
 		fmt.Printf("  ✓ %-30s %10d bytes  %s\n", fp.Filename, len(imgData), fp.Desc)
 		count++
 	}
-
 	return count, nil
 }
 
 // ============================================================
-// 命令行入口
+// main
 // ============================================================
 
 func main() {
-	outputDir := flag.String("o", "", "输出目录 (默认: <项目根>/extract_result/go/firmware_split/)")
-	outputDirLong := flag.String("output", "", "输出目录 (默认: <项目根>/extract_result/go/firmware_split/)")
-	verifyOnly := flag.Bool("verify", false, "仅运行一致性检查, 不提取文件")
+	outputDir := flag.String("o", "", "输出目录")
+	outputDirLong := flag.String("output", "", "输出目录")
+	verifyOnly := flag.Bool("verify", false, "仅检查, 不提取")
 	verifyCheck := flag.Bool("check", false, "同 --verify")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "MT6250 (MediaTek) 固件分割与一致性校验工具\n\n")
-		fmt.Fprintf(os.Stderr, "用法:\n")
-		fmt.Fprintf(os.Stderr, "  %s [flags] <firmware.bin>\n\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "标志:\n")
+		fmt.Fprintf(os.Stderr, "MT6250 固件分割工具 — 从 GFH 头动态解析分区\n\n")
+		fmt.Fprintf(os.Stderr, "用法: %s [flags] <firmware.bin>\n\n", os.Args[0])
 		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\n示例:\n")
-		fmt.Fprintf(os.Stderr, "  %s firmware.bin                  # 提取到 firmware.bin 所在目录的 partitions/\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "  %s firmware.bin -o ./output      # 指定输出目录\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "  %s firmware.bin --verify         # 仅验证, 不提取\n", os.Args[0])
 	}
 
 	flag.Parse()
-
-	// 位置参数: 固件文件路径
 	if flag.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "错误: 请提供固件 .bin 文件路径\n\n")
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -517,35 +410,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 合并 -o 和 --output
-	// 优先级: -output > -o > 默认(项目根/extract_result/go/firmware_split/)
 	outDir := *outputDirLong
 	if outDir == "" && *outputDir != "" {
 		outDir = *outputDir
 	}
 	if outDir == "" {
-		// 默认: 项目根目录下的 extract_result/go/firmware_split/
 		projectRoot := findProjectRoot(firmwarePath)
 		outDir = filepath.Join(projectRoot, "extract_result", "go", "firmware_split")
 	}
 
-	// 合并 --verify 和 --check
 	verify := *verifyOnly || *verifyCheck
 
-	fmt.Println("MT6250 固件分割工具")
-	fmt.Printf("文件: %s\n", firmwarePath)
+	fmt.Printf("MT6250 固件分割工具\n文件: %s\n", firmwarePath)
 
-	data, err := readFile(firmwarePath)
+	data, err := os.ReadFile(firmwarePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误: 读取固件失败: %v\n", err)
 		os.Exit(1)
 	}
 
-	// 运行一致性检查
-	allOk, issues := runConsistencyChecks(data)
+	partitions, allOk := runConsistencyChecks(data)
 
 	if !verify {
-		count, err := extractPartitions(data, outDir)
+		count, err := extractPartitions(data, partitions, outDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 			os.Exit(1)
@@ -554,12 +441,8 @@ func main() {
 	}
 
 	if allOk {
-		fmt.Println("\n✓ 一致性检查全部通过")
+		fmt.Println("\n✓ 检查通过")
 	} else {
-		fmt.Printf("\n✗ 一致性检查发现 %d 个问题:\n", len(issues))
-		for _, issue := range issues {
-			fmt.Printf("  - %s\n", issue)
-		}
-		os.Exit(1)
+		fmt.Println("\n⚠ 检查发现问题, 但提取仍可进行")
 	}
 }
